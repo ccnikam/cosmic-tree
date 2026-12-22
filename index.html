@@ -1,0 +1,921 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+    <meta name="color-scheme" content="dark" />
+    <link rel="icon" href="data:," />
+    <title>Cosmic Tree HTML</title>
+    <style>
+      * { box-sizing: border-box; }
+      html, body {
+        margin: 0;
+        padding: 0;
+        height: 100%;
+        background: #03020c;
+        overflow: hidden;
+        overscroll-behavior: none;
+      }
+      canvas {
+        display: block;
+        position: fixed;
+        inset: 0;
+        width: 100vw;
+        height: 100dvh;
+        background: #03020c;
+        touch-action: none;
+        cursor: grab;
+        -webkit-tap-highlight-color: transparent;
+        -webkit-user-select: none;
+        user-select: none;
+      }
+      canvas:active { cursor: grabbing; }
+    </style>
+  </head>
+  <body>
+    <canvas id="scene" aria-label="A tall cosmic tree on a starry near-black sky: an orange trunk rises high into thousands of interwoven branches shading from orange through yellow and green to teal tips, with tiny pink and blue asterisk flowers, four flat elliptical rings around its base, and curly orange roots below. Drag to move, pinch or scroll to zoom, double-tap to reset the view."></canvas>
+    <script>
+      (function () {
+        'use strict';
+
+        // ---------- seeded RNG: the same tree every loop ----------
+        function mulberry32(a) {
+          return function () {
+            a |= 0; a = (a + 0x6D2B79F5) | 0;
+            var t = Math.imul(a ^ (a >>> 15), 1 | a);
+            t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+            return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+          };
+        }
+        function clamp(v, lo, hi) { return Math.max(lo, Math.min(hi, v)); }
+
+        // ---------- timeline (seconds, ~20s loop) ----------
+        var T = {
+          starsEnd: 0.8,      // tiny stars appear
+          ringsStart: 0.6,    // four flat rings draw around the base
+          rootsStart: 1.4,    // curly roots spread below the rings
+          trunkStart: 2.4,    // the orange trunk rises, tall
+          trunkEnd: 4.4,
+          branchesStart: 3.8, // interwoven branches, right side first
+          branchesEnd: 12.8,
+          flowersStart: 8.8,  // asterisk flowers at the twig tips
+          holdEnd: 20.0,      // finished tree holds
+          fadeEnd: 20.6       // brief fade, then loop
+        };
+
+        // ---------- tree geometry (world space, isotropic) ----------
+        // The original cosmic tree at a taller, real-tree size:
+        // y = 0 is the ring plane at the trunk base, the trunk rises
+        // ~1.1 to a high fork, the canopy is a tall rounded dome of
+        // overlapping lobes topping out ~2.29 and reaching x ~±1.04,
+        // with wide, low side lobes so dense branches fill right out
+        // to (and past) both screen edges down to mid-height. The
+        // curly roots spread to x ~±0.58 and down to y ~-0.38.
+        // At the default phone framing the tree is deliberately
+        // cropped by the screen: the canopy spans over twice the
+        // viewport width, its top sits above the top edge, the rings
+        // also pass both edges, and the root tips end near the
+        // bottom. Zoom out to see the whole tree; drag / pinch to
+        // explore freely.
+        var LOBES = [ // cx, cy, rx, ry — the tall, uneven canopy dome
+          [0.00, 1.62, 0.62, 0.66],
+          [-0.48, 1.50, 0.44, 0.48],
+          [0.48, 1.50, 0.44, 0.48],
+          [-0.25, 1.92, 0.42, 0.36],
+          [0.25, 1.92, 0.42, 0.36],
+          [0.00, 1.20, 0.64, 0.42],
+          [-0.64, 1.30, 0.42, 0.50],
+          [0.64, 1.30, 0.42, 0.50],
+          [-0.72, 1.66, 0.32, 0.36],
+          [0.72, 1.66, 0.32, 0.36]
+        ];
+        function envD(x, y) {
+          var best = 1e9;
+          for (var i = 0; i < LOBES.length; i++) {
+            var L = LOBES[i];
+            var dx = (x - L[0]) / L[2], dy = (y - L[1]) / L[3];
+            var th = Math.atan2(y - L[1], x - L[0]);
+            var wob = 1 + 0.05 * Math.sin(3 * th + i * 1.7)
+                        + 0.03 * Math.sin(6 * th + i * 0.9);
+            var d = Math.sqrt(dx * dx + dy * dy) / wob;
+            if (d < best) best = d;
+          }
+          return best;
+        }
+
+        var segments = []; // interwoven branch strands
+        var flowers = [];  // asterisk flowers at twig tips
+
+        (function buildTree() {
+          var rng = mulberry32(226);
+
+          function steer(x, y, ang) {
+            var d = envD(x, y);
+            if (d > 0.70) {
+              // Near the dome's edge, round the heading along the
+              // silhouette so branches follow the dome instead of
+              // flattening against a ceiling or poking straight out.
+              var vx = Math.sin(ang), vy = Math.cos(ang);
+              var nx = x, ny = y - 1.58;
+              var nl = Math.hypot(nx, ny) || 1; nx /= nl; ny /= nl;
+              if (vx * nx + vy * ny > 0) {
+                var tx = -ny, ty = nx;
+                if (vx * tx + vy * ty < 0) { tx = -tx; ty = -ty; }
+                var f = Math.min(0.85, (d - 0.70) * 3.0);
+                vx = vx * (1 - f) + tx * f;
+                vy = vy * (1 - f) + ty * f;
+                ang = Math.atan2(vx, vy);
+              }
+            }
+            // Lower outer branches sag like a real tree's skirt,
+            // filling the sides down to about mid-height.
+            if (Math.abs(x) > 0.50 && y < 1.30) {
+              ang += Math.sign(x) * 0.45 * (Math.abs(x) - 0.50);
+            }
+            return clamp(ang, -1.85, 1.85);
+          }
+
+          // Branch colour by depth: orange trunk-ward, through yellow
+          // and yellow-green to lime, green, and teal tips.
+          var depthCols = ['#ff7a00', '#ff9500', '#ffb300', '#ffd000',
+            '#e3d800', '#a8dc00', '#5fd400', '#22cf7d', '#00c9a7',
+            '#00bfae', '#00b3c8', '#00a8d8', '#149fd8'];
+          var pinkCols = ['#ff4fa3', '#ff6ec7', '#ff2e9a', '#ffa8d2', '#e83e9e'];
+          var blueCols = ['#4fc3ff', '#29b6f6', '#81d4fa', '#38e1ff', '#5e9bff'];
+          var peachCols = ['#ffb26b', '#ff9e57', '#ffc48f'];
+
+          function addFlower(x, y, depth, gd) {
+            if (depth < 4) return;
+            if (rng() > (depth >= 8 ? 0.68 : 0.52)) return;
+            // Pink/magenta across the top-centre, light blue at the
+            // far edges and lower skirt, a few peach on the right.
+            var edge = Math.abs(x) / 1.04 + Math.max(0, 1.55 - y) * 0.28;
+            var color;
+            if (edge > 0.74 || (edge > 0.56 && rng() < 0.55)) {
+              color = blueCols[Math.floor(rng() * blueCols.length)];
+            } else if (x > 0.34 && rng() < 0.16) {
+              color = peachCols[Math.floor(rng() * peachCols.length)];
+            } else {
+              color = pinkCols[Math.floor(rng() * pinkCols.length)];
+            }
+            flowers.push({
+              x: x, y: y, gd: gd,
+              r: 0.008 + rng() * 0.008,
+              spokes: rng() < 0.5 ? 5 : 6,
+              rot: rng() * Math.PI,
+              color: color,
+              alpha: 0.75 + rng() * 0.25,
+              appear: 0 // set once branch timing is known
+            });
+          }
+
+          function branch(x, y, ang, len, depth, gen, gd) {
+            ang = steer(x, y, ang);
+            var bend = (rng() - 0.5) * 0.26 - ang * 0.08;
+            var mx = x + Math.sin(ang) * len * 0.55;
+            var my = y + Math.cos(ang) * len * 0.55;
+            var a2 = ang + bend;
+            var x2 = mx + Math.sin(a2) * len * 0.45;
+            var y2 = my + Math.cos(a2) * len * 0.45;
+            // Clip at the canopy envelope (a touch of overshoot keeps
+            // the outline organic rather than traced).
+            var clipped = false;
+            if (envD(x2, y2) > 1.03 && envD(x, y) <= 1.03) {
+              function pointAt(u) {
+                if (u < 0.55) {
+                  var q = u / 0.55;
+                  return [x + (mx - x) * q, y + (my - y) * q];
+                }
+                var q2 = (u - 0.55) / 0.45;
+                return [mx + (x2 - mx) * q2, my + (y2 - my) * q2];
+              }
+              var lo = 0, hi = 1;
+              for (var ci = 0; ci < 16; ci++) {
+                var mid = (lo + hi) / 2, pt = pointAt(mid);
+                if (envD(pt[0], pt[1]) <= 1.03) lo = mid; else hi = mid;
+              }
+              var endPt = pointAt(lo), midPt = pointAt(lo * 0.55);
+              mx = midPt[0]; my = midPt[1];
+              x2 = endPt[0]; y2 = endPt[1];
+              clipped = true;
+            }
+            segments.push({
+              x: x, y: y, mx: mx, my: my, x2: x2, y2: y2,
+              depth: depth, gd: gd
+            });
+            if (gen <= 0 || len < 0.015 || clipped) {
+              addFlower(x2, y2, depth, gd);
+              return;
+            }
+
+            // Side-shoots along the branch so strands cross and weave
+            // like the Loki multiverse tree — dense and complicated.
+            var shoots = 0;
+            if (gen >= 4 && depth <= 9) {
+              shoots = (rng() < 0.92 ? 1 : 0) + (rng() < 0.55 ? 1 : 0);
+            }
+            for (var i = 0; i < shoots; i++) {
+              var t = 0.25 + rng() * 0.55;
+              var sx = x + (x2 - x) * t;
+              var sy = y + (y2 - y) * t;
+              var side = rng() < 0.5 ? -1 : 1;
+              if (Math.abs(sx) > 0.12 && rng() < 0.38) side = sx > 0 ? -1 : 1;
+              branch(sx, sy, ang + side * (0.5 + rng() * 0.5),
+                len * (0.42 + rng() * 0.26), depth + 3,
+                Math.min(gen - 3, 3), gd + 0.9 + rng() * 0.5);
+            }
+
+            var r = rng();
+            var p1 = depth <= 1 ? 0.03 : (depth <= 4 ? 0.34 : 0.52);
+            var p3 = (depth >= 1 && depth <= 6) ? 0.26 : 0.12;
+            var nkids = r < p1 ? 1 : (r < p1 + p3 ? 3 : 2);
+            var spread = 0.30 + rng() * 0.26;
+            var offs;
+            if (nkids === 1) {
+              offs = [(rng() - 0.5) * 0.2];
+            } else if (nkids === 2) {
+              offs = [-spread * (0.65 + rng() * 0.6), spread * (0.65 + rng() * 0.6)];
+            } else {
+              offs = [-spread * (0.8 + rng() * 0.4), (rng() - 0.5) * 0.14,
+                      spread * (0.8 + rng() * 0.4)];
+            }
+            offs.sort(function (a, b) { return b - a; });
+            for (var k = 0; k < offs.length; k++) {
+              branch(x2, y2, (ang + offs[k]) * 0.94,
+                len * (0.78 + rng() * 0.10), depth + 1, gen - 1,
+                gd + 0.55 + rng() * 0.45);
+            }
+          }
+
+          // Nine main limbs leave the high fork at varied heights —
+          // the outermost pair arcs wide and low to fill the sides,
+          // the middle one is the central leader rising into the
+          // dome top. Short segments and many generations keep the
+          // canopy dense right out to its cropped edges.
+          var limbs = [ // angle, length, fork height
+            [1.28, 0.34, 0.86], [1.08, 0.32, 0.92], [0.72, 0.35, 1.00],
+            [0.38, 0.38, 1.06], [0.03, 0.40, 1.10],
+            [-0.36, 0.38, 1.05], [-0.70, 0.35, 0.99], [-1.06, 0.32, 0.91],
+            [-1.26, 0.34, 0.85]
+          ];
+          limbs.forEach(function (limb, idx) {
+            branch(0.005, limb[2], limb[0], limb[1], 0, 12, idx * 0.16);
+          });
+
+          // A much denser blossom layer on top of the tip flowers:
+          // cluster companions around every existing flower, plus
+          // extra flowers along the outer twigs and branch ends
+          // through the canopy. A separate RNG keeps the branch
+          // structure exactly as it was; colours follow the same
+          // placement (pink/magenta top-centre, light blue toward
+          // the far edges and lower skirt, a few peach on the
+          // right), and the extra flowers run a touch smaller so
+          // the rainbow branch detail still shows through.
+          (function addMoreFlowers() {
+            var frng = mulberry32(741852);
+            function extraColor(x, y) {
+              var edge = Math.abs(x) / 1.04 + Math.max(0, 1.55 - y) * 0.28;
+              if (edge > 0.74 || (edge > 0.56 && frng() < 0.55)) {
+                return blueCols[Math.floor(frng() * blueCols.length)];
+              }
+              if (x > 0.34 && frng() < 0.16) {
+                return peachCols[Math.floor(frng() * peachCols.length)];
+              }
+              return pinkCols[Math.floor(frng() * pinkCols.length)];
+            }
+            function pushExtra(x, y, gd) {
+              flowers.push({
+                x: x, y: y, gd: gd,
+                r: 0.0055 + frng() * 0.009,
+                spokes: frng() < 0.45 ? 4 : (frng() < 0.85 ? 5 : 6),
+                rot: frng() * Math.PI,
+                color: extraColor(x, y),
+                alpha: 0.72 + frng() * 0.28,
+                appear: 0 // set once branch timing is known
+              });
+            }
+            // Cluster companions hugging each original tip flower.
+            var baseCount = flowers.length;
+            for (var fi = 0; fi < baseCount; fi++) {
+              var f = flowers[fi];
+              var mates = 1 + (frng() < 0.18 ? 1 : 0);
+              for (var mi = 0; mi < mates; mi++) {
+                var a = frng() * Math.PI * 2;
+                var d = 0.011 + frng() * 0.019;
+                pushExtra(f.x + Math.cos(a) * d,
+                          f.y + Math.sin(a) * d, f.gd);
+              }
+            }
+            // Blossoms along outer twigs and branch ends, denser
+            // toward the canopy surface, sparser deep inside.
+            segments.forEach(function (seg) {
+              if (seg.depth < 5) return;
+              var p = seg.depth >= 9 ? 0.13
+                    : (seg.depth >= 7 ? 0.10 : 0.06);
+              var d = envD(seg.x2, seg.y2);
+              if (d > 0.82) p += 0.06;
+              else if (d < 0.40) p *= 0.45;
+              if (frng() > p) return;
+              var t = 0.30 + frng() * 0.70;
+              var x = seg.x + (seg.x2 - seg.x) * t +
+                      (frng() - 0.5) * 0.012;
+              var y = seg.y + (seg.y2 - seg.y) * t +
+                      (frng() - 0.5) * 0.012;
+              pushExtra(x, y, seg.gd);
+              if (frng() < 0.30) {
+                var a2 = frng() * Math.PI * 2;
+                var d2 = 0.010 + frng() * 0.016;
+                pushExtra(x + Math.cos(a2) * d2,
+                          y + Math.sin(a2) * d2, seg.gd);
+              }
+            });
+          })();
+
+          var span = T.branchesEnd - T.branchesStart;
+          var maxGd = 0;
+          segments.forEach(function (seg) { if (seg.gd > maxGd) maxGd = seg.gd; });
+          segments.forEach(function (seg) {
+            // Right side grows first, then sweeps across to the left.
+            seg.appear = T.branchesStart +
+              Math.max(0, seg.gd) / maxGd * span -
+              clamp(seg.x, -1.04, 1.04) * 0.65;
+            seg.minx = Math.min(seg.x, seg.mx, seg.x2);
+            seg.maxx = Math.max(seg.x, seg.mx, seg.x2);
+            seg.miny = Math.min(seg.y, seg.my, seg.y2);
+            seg.maxy = Math.max(seg.y, seg.my, seg.y2);
+            seg.color = depthCols[Math.min(depthCols.length - 1, seg.depth)];
+            seg.alpha = seg.depth <= 5 ? 0.96 : 0.88;
+            seg.width = Math.max(0.0011, 0.020 * Math.pow(0.68, seg.depth));
+          });
+          segments.sort(function (a, b) { return a.gd - b.gd; });
+
+          flowers.forEach(function (fl) {
+            fl.appear = Math.min(16.2, Math.max(
+              T.flowersStart + rng() * 5.5,
+              T.branchesStart + Math.max(0, fl.gd) / maxGd * span + 0.7));
+          });
+        })();
+
+        // Segment groups batched by colour/alpha/depth.
+        var segmentGroups = [], segGroupMap = {};
+        segments.forEach(function (seg) {
+          var key = seg.color + '|' + seg.depth;
+          if (!segGroupMap[key]) {
+            segGroupMap[key] = {
+              color: seg.color, alpha: seg.alpha, depth: seg.depth,
+              width: seg.width, segs: []
+            };
+            segmentGroups.push(segGroupMap[key]);
+          }
+          segGroupMap[key].segs.push(seg);
+        });
+        segmentGroups.sort(function (a, b) { return a.depth - b.depth; });
+
+        // Flower groups batched by colour.
+        var flowerGroups = [], flowerGroupMap = {};
+        flowers.forEach(function (fl) {
+          if (!flowerGroupMap[fl.color]) {
+            flowerGroupMap[fl.color] = { color: fl.color, items: [] };
+            flowerGroups.push(flowerGroupMap[fl.color]);
+          }
+          flowerGroupMap[fl.color].items.push(fl);
+        });
+
+        // ---------- trunk: tall, tapered, orange ----------
+        var trunkProfile = [ // y, halfWidth, centreX
+          [-0.03, 0.030, 0.000], [0.06, 0.025, 0.001], [0.24, 0.022, -0.002],
+          [0.45, 0.018, 0.002], [0.66, 0.016, -0.001], [0.84, 0.013, 0.001],
+          [0.98, 0.011, 0.003], [1.12, 0.008, 0.005]
+        ];
+
+        // ---------- rings: four flat ellipses around the base ----------
+        var rings = [ // radiusX, colour — outside to in
+          [0.64, '#b3541e'], [0.545, '#a8a02c'],
+          [0.455, '#3fae4a'], [0.365, '#149e8c']
+        ];
+
+        // ---------- roots: curly orange/yellow tendrils ----------
+        var roots = [];
+        (function buildRoots() {
+          var rng = mulberry32(5150);
+          var rootCols = ['#ff7a00', '#ff9500', '#ffb300', '#ff8c1a'];
+          function rootPath(sx, sy, ang, L, amp, phase, curlDir, curlR) {
+            var dx = Math.sin(ang), dy = -Math.cos(ang);
+            var px = Math.cos(ang), py = Math.sin(ang);
+            var pts = [], mainN = 30;
+            for (var i = 0; i <= mainN; i++) {
+              var t = i / mainN;
+              var along = L * 0.84 * t;
+              // Roots first run outward under the rings, then dive.
+              var lift = Math.sin(Math.min(1, t * 1.6) * Math.PI * 0.5);
+              var off = amp * Math.sin(phase + t * 8.0) * t;
+              pts.push([
+                sx + dx * along * (0.75 + 0.25 * lift) + px * off,
+                sy + dy * along * lift * 0.72 + py * off * 0.4 +
+                  (1 - lift) * 0.015
+              ]);
+            }
+            var end = pts[pts.length - 1];
+            var cx = end[0] + px * curlDir * curlR;
+            var cy = end[1] + py * curlDir * curlR * 0.72;
+            var vx = end[0] - cx, vy = end[1] - cy;
+            for (var j = 1; j <= 22; j++) {
+              var u = j / 22;
+              var th = curlDir * u * Math.PI * 3.0;
+              var rr = 1 - 0.66 * u;
+              var cos = Math.cos(th), sin = Math.sin(th);
+              pts.push([cx + (vx * cos - vy * sin) * rr,
+                        cy + (vx * sin + vy * cos) * rr]);
+            }
+            return pts;
+          }
+          function addRoot(pts, appear, dur, width0, color) {
+            var b = { minx: 1e9, maxx: -1e9, miny: 1e9, maxy: -1e9 };
+            pts.forEach(function (pt) {
+              b.minx = Math.min(b.minx, pt[0]); b.maxx = Math.max(b.maxx, pt[0]);
+              b.miny = Math.min(b.miny, pt[1]); b.maxy = Math.max(b.maxy, pt[1]);
+            });
+            roots.push({ pts: pts, appear: appear, dur: dur,
+                         width0: width0, color: color, bounds: b });
+          }
+          var n = 13, mains = [];
+          for (var i = 0; i < n; i++) {
+            var f = i / (n - 1);
+            var ang = (-78 + f * 156) * Math.PI / 180;
+            var edge = Math.abs(f - 0.5) * 2;
+            mains.push({
+              ang: ang, edge: edge,
+              L: 0.54 - edge * 0.05 + (rng() - 0.5) * 0.03,
+              order: Math.abs(i - (n - 1) / 2),
+              color: rootCols[i % rootCols.length]
+            });
+          }
+          mains.sort(function (a, b) { return a.order - b.order; });
+          mains.forEach(function (m, idx) {
+            var appear = T.rootsStart + idx * 0.11;
+            var curlDir = idx % 2 === 0 ? 1 : -1;
+            var sx = Math.sin(m.ang) * 0.030;
+            var pts = rootPath(sx, 0.01, m.ang, m.L, 0.045,
+                               rng() * Math.PI * 2, curlDir, 0.045);
+            addRoot(pts, appear, 1.0, 0.015, m.color);
+            [10, 18, 25].forEach(function (at, k) {
+              var side = rng() < 0.5 ? -1 : 1;
+              var a2 = clamp(m.ang + side * (0.45 + rng() * 0.35), -1.5, 1.5);
+              var start = pts[at];
+              var pts2 = rootPath(start[0], start[1], a2,
+                m.L * (k === 0 ? 0.42 : (k === 1 ? 0.34 : 0.26)),
+                0.026, rng() * Math.PI * 2, -curlDir, 0.028);
+              addRoot(pts2, appear + 0.35 + k * 0.12, 0.8, 0.0075,
+                      rootCols[(idx + k + 1) % rootCols.length]);
+            });
+          });
+        })();
+
+        // ---------- stars: ~210 tiny static points ----------
+        var stars = [];
+        (function buildStars() {
+          var rng = mulberry32(999);
+          var starCols = ['#ffffff', '#cfe4ff', '#fff3c4'];
+          for (var j = 0; j < 210; j++) {
+            stars.push({
+              x: (rng() * 2 - 1) * 1.7,
+              y: -0.55 + Math.pow(rng(), 0.8) * 3.3,
+              r: 0.35 + rng() * 0.85,
+              color: starCols[Math.floor(rng() * starCols.length)],
+              alpha: 0.30 + rng() * 0.55,
+              appear: rng() * T.starsEnd
+            });
+          }
+        })();
+
+        // ---------- canvas & view transform ----------
+        // screen = (tx + x*S, ty - y*S). Drag pans without limits;
+        // pinch/wheel zooms about the fingers/cursor, effectively
+        // unbounded; double-tap animates back to the default framing.
+        var canvas = document.getElementById('scene');
+        var ctx = canvas.getContext('2d');
+        var vw = 0, vh = 0, baseScale = 1;
+        // Horizontal spread: world x is drawn 1.2x wider than world y
+        // so the canopy truly runs across/past both screen edges at
+        // the default framing while the tree stays tall. (An earlier
+        // framing only reached ~6% past each edge with sparse tips,
+        // which read as not crossing the screen at all.)
+        var XSTRETCH = 1.2;
+        var view = { zoom: 1, tx: 0, ty: 0 };
+        var userMoved = false;
+        var viewAnim = null;
+
+        function defaultView() {
+          // Portrait: scale is based on viewport WIDTH (0.88 * vw;
+          // the vh term only caps shorter screens) so tall phones do
+          // not shrink the tree. With XSTRETCH and the wide side
+          // lobes the canopy spans over twice the width — cropped
+          // by both side edges, dense branches filling the sides
+          // down to about mid-height — its top (y 2.29) sits above
+          // the top edge, the ring plane (y 0) is at ~84% of the
+          // height with rings passing both edges, and the root tips
+          // end near the bottom. Landscape: whole tree fits.
+          var portrait = vw < vh;
+          var s = portrait
+            ? Math.min(vw * 0.88, vh * 0.41)
+            : Math.min(vw / 2.3, vh / 2.95);
+          var ty = portrait
+            ? vh * 0.84
+            : vh / 2 + 0.95 * s;
+          return { zoom: 1, tx: vw / 2, ty: ty, scale: s };
+        }
+
+        function resize() {
+          var dpr = Math.min(window.devicePixelRatio || 1, 2);
+          var oldVw = vw, oldVh = vh, oldS = baseScale * view.zoom;
+          var cxw = oldVw ? (oldVw / 2 - view.tx) / (oldS * XSTRETCH) : 0;
+          var cyw = oldVh ? (view.ty - oldVh / 2) / oldS : 0;
+          vw = window.innerWidth;
+          vh = window.innerHeight;
+          if (!vw || !vh) return;
+          if (vw === oldVw && vh === oldVh && canvas.width) return;
+          // Pin the canvas box in px as well as the bitmap, so a
+          // viewer that first lays the frame out short (preview
+          // height) and then expands it cannot leave the scene
+          // squeezed into a strip at the top.
+          canvas.style.width = vw + 'px';
+          canvas.style.height = vh + 'px';
+          canvas.width = Math.round(vw * dpr);
+          canvas.height = Math.round(vh * dpr);
+          ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+          var dv = defaultView();
+          baseScale = dv.scale;
+          if (!userMoved || !oldVw) {
+            view.zoom = 1; view.tx = dv.tx; view.ty = dv.ty;
+          } else {
+            var s = baseScale * view.zoom;
+            view.tx = vw / 2 - cxw * s * XSTRETCH;
+            view.ty = vh / 2 + cyw * s;
+          }
+        }
+        window.addEventListener('resize', resize);
+        window.addEventListener('orientationchange', resize);
+        if (window.visualViewport) {
+          window.visualViewport.addEventListener('resize', resize);
+        }
+        resize();
+        // The app viewer may settle its frame size a beat after load
+        // (or expand from a short preview without a resize event
+        // reaching the page); re-measure then, and the frame loop
+        // below keeps checking, so the default framing is always
+        // computed from the real visible size.
+        requestAnimationFrame(resize);
+        setTimeout(resize, 350);
+        window.addEventListener('load', resize);
+
+        function zoomAbout(px, py, factor) {
+          if (!isFinite(factor) || factor <= 0) return;
+          var nz = clamp(view.zoom * factor, 1e-9, 1e12);
+          var f = nz / view.zoom;
+          view.tx = px - (px - view.tx) * f;
+          view.ty = py - (py - view.ty) * f;
+          view.zoom = nz;
+          userMoved = true;
+        }
+
+        function resetView() {
+          var dv = defaultView();
+          viewAnim = {
+            start: performance.now(), dur: 420,
+            fromTx: view.tx, fromTy: view.ty,
+            fromLogZoom: Math.log(view.zoom),
+            toTx: dv.tx, toTy: dv.ty, toLogZoom: 0
+          };
+        }
+
+        // ---------- pointer interaction ----------
+        var pointers = new Map();
+        var gesture = null;
+        var lastTap = { t: 0, x: 0, y: 0 };
+
+        canvas.addEventListener('pointerdown', function (e) {
+          viewAnim = null;
+          try { canvas.setPointerCapture(e.pointerId); } catch (err) {}
+          pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+          if (pointers.size === 1) {
+            gesture = { startT: performance.now(), moved: 0, maxPtr: 1 };
+          } else if (gesture) {
+            gesture.maxPtr = Math.max(gesture.maxPtr, pointers.size);
+          }
+        });
+
+        canvas.addEventListener('pointermove', function (e) {
+          var prev = pointers.get(e.pointerId);
+          if (!prev) return;
+          if (pointers.size === 1) {
+            var dx = e.clientX - prev.x, dy = e.clientY - prev.y;
+            view.tx += dx;
+            view.ty += dy;
+            if (dx || dy) userMoved = true;
+            if (gesture) gesture.moved += Math.abs(dx) + Math.abs(dy);
+            pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+          } else if (pointers.size === 2) {
+            var pts = Array.from(pointers.values());
+            var prevMidX = (pts[0].x + pts[1].x) / 2;
+            var prevMidY = (pts[0].y + pts[1].y) / 2;
+            var prevDist = Math.hypot(pts[0].x - pts[1].x, pts[0].y - pts[1].y);
+            pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+            pts = Array.from(pointers.values());
+            var midX = (pts[0].x + pts[1].x) / 2;
+            var midY = (pts[0].y + pts[1].y) / 2;
+            var dist = Math.hypot(pts[0].x - pts[1].x, pts[0].y - pts[1].y);
+            view.tx += midX - prevMidX;
+            view.ty += midY - prevMidY;
+            if (prevDist > 0 && dist > 0) zoomAbout(midX, midY, dist / prevDist);
+            userMoved = true;
+            if (gesture) gesture.moved += Math.abs(midX - prevMidX) +
+              Math.abs(midY - prevMidY) + Math.abs(dist - prevDist);
+          } else {
+            pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+          }
+        });
+
+        function endPointer(e, cancelled) {
+          if (!pointers.has(e.pointerId)) return;
+          var wasSingle = pointers.size === 1;
+          pointers.delete(e.pointerId);
+          if (cancelled || !wasSingle || !gesture) return;
+          var dt = performance.now() - gesture.startT;
+          var isTap = gesture.maxPtr === 1 && dt < 350 && gesture.moved < 10;
+          gesture = null;
+          if (!isTap) return;
+          var now = performance.now();
+          if (now - lastTap.t < 380 &&
+              Math.hypot(e.clientX - lastTap.x, e.clientY - lastTap.y) < 48) {
+            lastTap.t = 0;
+            resetView();
+          } else {
+            lastTap = { t: now, x: e.clientX, y: e.clientY };
+          }
+        }
+        canvas.addEventListener('pointerup', function (e) { endPointer(e, false); });
+        canvas.addEventListener('pointercancel', function (e) { endPointer(e, true); });
+
+        canvas.addEventListener('wheel', function (e) {
+          e.preventDefault();
+          viewAnim = null;
+          var delta = e.deltaY * (e.deltaMode === 1 ? 33 : (e.deltaMode === 2 ? vh : 1));
+          var factor = Math.exp(-delta * (e.ctrlKey ? 0.01 : 0.0016));
+          zoomAbout(e.clientX, e.clientY, factor);
+        }, { passive: false });
+
+        canvas.addEventListener('contextmenu', function (e) { e.preventDefault(); });
+        document.addEventListener('gesturestart', function (e) { e.preventDefault(); });
+        document.addEventListener('gesturechange', function (e) { e.preventDefault(); });
+
+        // ---------- drawing ----------
+        function draw(t) {
+          ctx.fillStyle = '#03020c';
+          ctx.fillRect(0, 0, vw, vh);
+
+          var S = baseScale * view.zoom;
+          var tx = view.tx, ty = view.ty;
+          function X(x) { return tx + x * S * XSTRETCH; }
+          function Y(y) { return ty - y * S; }
+          ctx.lineCap = 'round';
+          ctx.lineJoin = 'round';
+
+          // Stars.
+          var starScale = 0.9 * Math.pow(view.zoom, 0.5);
+          for (var si = 0; si < stars.length; si++) {
+            var st = stars[si];
+            if (t < st.appear) continue;
+            var sx = X(st.x), sy = Y(st.y);
+            if (sx < -20 || sx > vw + 20 || sy < -20 || sy > vh + 20) continue;
+            ctx.globalAlpha = st.alpha * clamp((t - st.appear) / 0.4, 0, 1);
+            ctx.fillStyle = st.color;
+            ctx.beginPath();
+            ctx.arc(sx, sy, Math.max(0.3, st.r * starScale), 0, Math.PI * 2);
+            ctx.fill();
+          }
+          ctx.globalAlpha = 1;
+
+          // Four flat elliptical rings around the trunk base, each
+          // drawing itself around in turn.
+          rings.forEach(function (ring, ri) {
+            var rp = clamp((t - (T.ringsStart + ri * 0.28)) / 1.1, 0, 1);
+            if (rp <= 0) return;
+            ctx.globalAlpha = 0.92;
+            ctx.strokeStyle = ring[1];
+            ctx.lineWidth = Math.max(0.8, 0.0042 * S);
+            ctx.beginPath();
+            ctx.ellipse(X(0), Y(0), ring[0] * S * XSTRETCH, ring[0] * 0.155 * S,
+              0, -Math.PI / 2, -Math.PI / 2 + rp * Math.PI * 2);
+            ctx.stroke();
+          });
+          ctx.globalAlpha = 1;
+
+          // Curly roots: wavy orange/yellow tendrils ending in
+          // spiral curls, with curly rootlets branching off.
+          roots.forEach(function (root) {
+            var b = root.bounds;
+            if (X(b.maxx) < -6 || X(b.minx) > vw + 6 ||
+                Y(b.miny) < -6 || Y(b.maxy) > vh + 6) return;
+            var rp = clamp((t - root.appear) / root.dur, 0, 1);
+            if (rp <= 0) return;
+            var pts = root.pts;
+            var whole = Math.floor(rp * (pts.length - 1));
+            ctx.globalAlpha = 0.95;
+            ctx.strokeStyle = root.color;
+            for (var pi = 0; pi < whole; pi++) {
+              var u = pi / (pts.length - 1);
+              var w = root.width0 * (1 - u * 0.78);
+              ctx.lineWidth = Math.max(0.6, w * S);
+              ctx.beginPath();
+              ctx.moveTo(X(pts[pi][0]), Y(pts[pi][1]));
+              ctx.lineTo(X(pts[pi + 1][0]), Y(pts[pi + 1][1]));
+              ctx.stroke();
+            }
+          });
+          ctx.globalAlpha = 1;
+
+          // Trunk: rises with a growth clip, orange and tapered.
+          var trunkP = clamp((t - T.trunkStart) / (T.trunkEnd - T.trunkStart), 0, 1);
+          if (trunkP > 0) {
+            var growY = -0.03 + trunkP * 1.18;
+            ctx.save();
+            ctx.beginPath();
+            ctx.rect(0, Y(growY), vw, vh - Y(growY));
+            ctx.clip();
+            ctx.beginPath();
+            trunkProfile.forEach(function (p, i) {
+              var x = X(p[2] - p[1]);
+              var y = Y(p[0]);
+              if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+            });
+            for (var ti = trunkProfile.length - 1; ti >= 0; ti--) {
+              var tp = trunkProfile[ti];
+              ctx.lineTo(X(tp[2] + tp[1]), Y(tp[0]));
+            }
+            ctx.closePath();
+            var trunkGrad = ctx.createLinearGradient(0, Y(-0.03), 0, Y(1.12));
+            trunkGrad.addColorStop(0, '#f96d00');
+            trunkGrad.addColorStop(0.55, '#ff7a00');
+            trunkGrad.addColorStop(1, '#ff9500');
+            ctx.fillStyle = trunkGrad;
+            ctx.fill();
+            // A lighter core line up the trunk.
+            ctx.strokeStyle = 'rgba(255,190,80,0.55)';
+            ctx.lineWidth = Math.max(0.7, 0.006 * S);
+            ctx.beginPath();
+            trunkProfile.forEach(function (p, i) {
+              if (i === 0) ctx.moveTo(X(p[2]), Y(p[0]));
+              else ctx.lineTo(X(p[2]), Y(p[0]));
+            });
+            ctx.stroke();
+            ctx.restore();
+          }
+
+          // Branches: thousands of interwoven strands, each extending
+          // along its bent path as it grows, orange at the fork
+          // shading out to teal at the tips.
+          function strandPath(seg) {
+            var p = clamp((t - seg.appear) / 0.45, 0, 1);
+            ctx.moveTo(X(seg.x), Y(seg.y));
+            if (p < 0.55) {
+              var q = p / 0.55;
+              ctx.lineTo(X(seg.x + (seg.mx - seg.x) * q),
+                         Y(seg.y + (seg.my - seg.y) * q));
+            } else {
+              var q2 = (p - 0.55) / 0.45;
+              ctx.lineTo(X(seg.mx), Y(seg.my));
+              ctx.lineTo(X(seg.mx + (seg.x2 - seg.mx) * q2),
+                         Y(seg.my + (seg.y2 - seg.my) * q2));
+            }
+          }
+          segmentGroups.forEach(function (grp) {
+            ctx.globalAlpha = grp.alpha;
+            ctx.strokeStyle = grp.color;
+            ctx.lineWidth = Math.max(0.55, grp.width * S);
+            ctx.beginPath();
+            grp.segs.forEach(function (seg) {
+              if (t < seg.appear) return;
+              if (X(seg.maxx) < -8 || X(seg.minx) > vw + 8 ||
+                  Y(seg.miny) < -8 || Y(seg.maxy) > vh + 8) return;
+              strandPath(seg);
+            });
+            ctx.stroke();
+          });
+          ctx.globalAlpha = 1;
+
+          // Asterisk flowers at the twig tips, popping in with a
+          // quick grow, batched by colour.
+          flowerGroups.forEach(function (grp) {
+            ctx.strokeStyle = grp.color;
+            ctx.lineWidth = Math.max(0.7, 0.0034 * S);
+            ctx.beginPath();
+            grp.items.forEach(function (fl) {
+              if (t < fl.appear) return;
+              var grow = clamp((t - fl.appear) / 0.45, 0, 1);
+              var r = fl.r * S * (0.3 + 0.7 * grow);
+              var cx = X(fl.x), cy = Y(fl.y);
+              if (cx + r < 0 || cx - r > vw || cy + r < 0 || cy - r > vh) return;
+              for (var k = 0; k < fl.spokes; k++) {
+                var a = fl.rot + k * Math.PI / fl.spokes;
+                var dx = Math.cos(a) * r, dy = Math.sin(a) * r;
+                ctx.moveTo(cx - dx, cy - dy);
+                ctx.lineTo(cx + dx, cy + dy);
+              }
+            });
+            ctx.globalAlpha = 0.92;
+            ctx.stroke();
+          });
+          ctx.globalAlpha = 1;
+
+          // Loop fade (screen-space; the view survives the restart).
+          if (t > T.holdEnd) {
+            ctx.fillStyle = 'rgba(3,2,12,' +
+              clamp((t - T.holdEnd) / (T.fadeEnd - T.holdEnd), 0, 1) + ')';
+            ctx.fillRect(0, 0, vw, vh);
+          }
+        }
+
+        // ---------- clock ----------
+        var reduced = window.matchMedia &&
+          window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+        var elapsed = reduced ? 17 : 0;
+        var seekParam = /[?&]t=([0-9.]+)/.exec(window.location.search || '');
+        if (seekParam) elapsed = parseFloat(seekParam[1]) || 0;
+        var last = null;
+
+        function frame(now) {
+          // Self-heal if the viewer changed the frame size without
+          // firing resize: re-frame (default view if untouched,
+          // same centre if the user has moved it).
+          if (window.innerWidth !== vw || window.innerHeight !== vh) {
+            resize();
+          }
+          if (last === null) last = now;
+          var dt = Math.min((now - last) / 1000, 0.05);
+          last = now;
+          if (!reduced && !seekParam) {
+            elapsed += dt;
+            if (elapsed >= T.fadeEnd) elapsed = 0;
+          }
+          if (viewAnim) {
+            var p = clamp((now - viewAnim.start) / viewAnim.dur, 0, 1);
+            var e = p < 0.5 ? 4 * p * p * p : 1 - Math.pow(-2 * p + 2, 3) / 2;
+            view.tx = viewAnim.fromTx + (viewAnim.toTx - viewAnim.fromTx) * e;
+            view.ty = viewAnim.fromTy + (viewAnim.toTy - viewAnim.fromTy) * e;
+            view.zoom = Math.exp(viewAnim.fromLogZoom +
+              (viewAnim.toLogZoom - viewAnim.fromLogZoom) * e);
+            if (p >= 1) { viewAnim = null; userMoved = false; }
+          }
+          draw(elapsed);
+          requestAnimationFrame(frame);
+        }
+        requestAnimationFrame(frame);
+
+        // Verification hooks (invisible): jump the clock, read/set view.
+        window.__cosmicSeek = function (seconds) { elapsed = seconds; };
+        window.__cosmicView = function () {
+          function boundsOf(items, get) {
+            var b = { minx: 1e9, maxx: -1e9, miny: 1e9, maxy: -1e9 };
+            items.forEach(function (it) {
+              var p = get(it);
+              b.minx = Math.min(b.minx, p[0]); b.maxx = Math.max(b.maxx, p[0]);
+              b.miny = Math.min(b.miny, p[1]); b.maxy = Math.max(b.maxy, p[1]);
+            });
+            return b;
+          }
+          var canopy = boundsOf(segments, function (s) { return [s.x2, s.y2]; });
+          segments.forEach(function (s) {
+            canopy.minx = Math.min(canopy.minx, s.x);
+            canopy.maxx = Math.max(canopy.maxx, s.x);
+            canopy.miny = Math.min(canopy.miny, s.y);
+            canopy.maxy = Math.max(canopy.maxy, s.y);
+          });
+          return {
+            zoom: view.zoom, tx: view.tx, ty: view.ty,
+            baseScale: baseScale, xStretch: XSTRETCH,
+            elapsed: elapsed, vw: vw, vh: vh,
+            segments: segments.length, flowers: flowers.length,
+            stars: stars.length,
+            canopyBounds: canopy,
+            flowerBounds: boundsOf(flowers, function (f) { return [f.x, f.y]; }),
+            rootBounds: (function () {
+              var b = { minx: 1e9, maxx: -1e9, miny: 1e9, maxy: -1e9 };
+              roots.forEach(function (rt) {
+                b.minx = Math.min(b.minx, rt.bounds.minx);
+                b.maxx = Math.max(b.maxx, rt.bounds.maxx);
+                b.miny = Math.min(b.miny, rt.bounds.miny);
+                b.maxy = Math.max(b.maxy, rt.bounds.maxy);
+              });
+              return b;
+            })()
+          };
+        };
+        window.__cosmicSetView = function (zoom, tx, ty) {
+          viewAnim = null;
+          view.zoom = zoom; view.tx = tx; view.ty = ty;
+          userMoved = true;
+        };
+      })();
+    </script>
+  </body>
+</html>
